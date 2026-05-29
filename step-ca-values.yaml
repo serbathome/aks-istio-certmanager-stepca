@@ -1,0 +1,108 @@
+ca:
+  bootstrap:
+    # Patch ca.json after step ca init to add the ACME provisioner.
+    # The bootstrap init container has jq available.
+    # Without this, only the default JWK (admin) provisioner is created and
+    # cert-manager cannot issue certificates via ACME.
+    #
+    # NOTE: postInitHook is only used when inject.enabled=false (self-signed CA).
+    # When using an enterprise CA via inject.enabled=true, the bootstrap init
+    # container is skipped and the ACME provisioner is declared directly in
+    # inject.config.files.ca.json.authority.provisioners below.
+    postInitHook: |
+      jq '.authority.provisioners += [{"type":"ACME","name":"acme","forceCN":false}]' \
+        /home/step/config/ca.json > /tmp/ca.json \
+        && mv /tmp/ca.json /home/step/config/ca.json
+
+# ---------------------------------------------------------------------------
+# BYO enterprise issuing CA (alternative to the self-signed / postInitHook path)
+# ---------------------------------------------------------------------------
+# Uncomment and populate this block to provide your own issuing CA cert + key
+# instead of letting the chart generate a self-signed root and intermediate.
+#
+# step-ca only needs the ISSUING (intermediate) CA cert and its encrypted key.
+# You do NOT need to supply the root CA key — only the root CA cert (so step-ca
+# can serve it to clients as the trust anchor).
+#
+# How to prepare the values:
+#   1. Encrypt your issuing CA private key with step:
+#        step crypto key format --pem --password-file pass.txt issuing-ca.key
+#      Or with openssl:
+#        openssl pkcs8 -topk8 -in issuing-ca.key -out issuing-ca-enc.key
+#
+#   2. Base64-encode the password (used for ca_password):
+#        echo -n 'your-key-password' | base64
+#
+#   3. Paste PEM blocks verbatim (with leading |) for cert fields.
+#      Paste the base64-encoded encrypted key for key fields.
+#
+# inject:
+#   enabled: true
+#
+#   config:
+#     files:
+#       ca.json:
+#         # Path to the root CA cert that step-ca serves to clients
+#         root: /home/step/certs/root_ca.crt
+#         # Path to your issuing CA cert
+#         crt: /home/step/certs/intermediate_ca.crt
+#         key: /home/step/secrets/intermediate_ca_key
+#         address: 0.0.0.0:9000
+#         dnsNames:
+#           - step-certificates.step-ca.svc.cluster.local
+#           - 127.0.0.1
+#         logger:
+#           format: json
+#         db:
+#           type: badgerv2
+#           dataSource: /home/step/db
+#         authority:
+#           provisioners:
+#             # ACME provisioner — the only one required for cert-manager.
+#             # A JWK admin provisioner is NOT needed for the ACME/cert-manager
+#             # flow; omit it unless you need manual `step ca` CLI access to the CA.
+#             - type: ACME
+#               name: acme
+#               forceCN: false
+#         tls:
+#           minVersion: 1.2
+#           maxVersion: 1.3
+#       defaults.json:
+#         ca-url: https://step-certificates.step-ca.svc.cluster.local
+#         ca-config: /home/step/config/ca.json
+#         fingerprint: <sha256-of-root-ca-cert>   # step certificate fingerprint root_ca.crt
+#         root: /home/step/certs/root_ca.crt
+#
+#   certificates:
+#     # PEM of the enterprise root CA (trust anchor served to clients)
+#     root_ca: |
+#       -----BEGIN CERTIFICATE-----
+#       <root-ca-pem>
+#       -----END CERTIFICATE-----
+#
+#     # PEM of your enterprise issuing CA cert
+#     intermediate_ca: |
+#       -----BEGIN CERTIFICATE-----
+#       <issuing-ca-pem>
+#       -----END CERTIFICATE-----
+#
+#   secrets:
+#     # base64-encoded password that encrypts intermediate_ca_key below
+#     ca_password: "<base64-encoded-key-password>"
+#     # A provisioner password for the JWK admin provisioner (base64-encoded)
+#     provisioner_password: "<base64-encoded-provisioner-password>"
+#
+#     x509:
+#       enabled: true
+#       # PEM of the encrypted issuing CA private key (PKCS#8 or SEC1 format)
+#       intermediate_ca_key: |
+#         -----BEGIN EC PRIVATE KEY-----
+#         <encrypted-issuing-ca-key>
+#         -----END EC PRIVATE KEY-----
+#
+#       # Root CA key is optional — omit it if your enterprise root key is
+#       # kept offline (recommended). step-ca does not need to sign with it.
+#       root_ca_key: ""
+#
+#     ssh:
+#       enabled: false   # disable SSH CA if not needed

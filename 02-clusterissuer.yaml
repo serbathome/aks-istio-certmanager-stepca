@@ -1,0 +1,33 @@
+# ClusterIssuer that uses smallstep CA as an ACME server.
+# cert-manager uses ACME HTTP-01 challenge over the Istio Gateway HTTPRoute.
+#
+# Prerequisites:
+#   - smallstep step-certificates running in namespace step-ca
+#   - The ACME provisioner enabled on the step-ca instance
+#   - caBundle: base64-encoded root CA certificate of the step-ca instance
+#     (run: kubectl get secret -n step-ca step-certificates-root-ca -o jsonpath='{.data.root_ca\.crt}' | base64 -w0)
+#
+# To obtain the caBundle value from an existing cluster:
+#   kubectl get clusterissuer step-ca-issuer -o jsonpath='{.spec.acme.caBundle}'
+apiVersion: cert-manager.io/v1
+kind: ClusterIssuer
+metadata:
+  name: step-ca-issuer
+spec:
+  acme:
+    # Internal cluster URL for the step-ca ACME directory
+    server: https://step-certificates.step-ca.svc.cluster.local/acme/acme/directory
+    # base64-encoded root CA cert of the step-ca instance
+    caBundle: LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0tCk1JSUJ3ekNDQVdtZ0F3SUJBZ0lRUFVaSlFXOWRVeEZNeSs3N3I5Q0N6ekFLQmdncWhrak9QUVFEQWpCQU1Sb3cKR0FZRFZRUUtFeEZUZEdWd0lFTmxjblJwWm1sallYUmxjekVpTUNBR0ExVUVBeE1aVTNSbGNDQkRaWEowYVdacApZMkYwWlhNZ1VtOXZkQ0JEUVRBZUZ3MHlOakExTWpjeE5EUTNNVEJhRncwek5qQTFNalF4TkRRM01UQmFNRUF4CkdqQVlCZ05WQkFvVEVWTjBaWEFnUTJWeWRHbG1hV05oZEdWek1TSXdJQVlEVlFRREV4bFRkR1Z3SUVObGNuUnAKWm1sallYUmxjeUJTYjI5MElFTkJNRmt3RXdZSEtvWkl6ajBDQVFZSUtvWkl6ajBEQVFjRFFnQUVnUFdEK05udQpxd3Y1eUdRSEt2TG1pc3U4ckRpaTE1eTNZdUozRU4vbXplSk1wZ0x1M3Q1YzlwM3pLSGZtMmgxS0FNNS9uRVlQCnkySXpPOUJCbFlhNUs2TkZNRU13RGdZRFZSMFBBUUgvQkFRREFnRUdNQklHQTFVZEV3RUIvd1FJTUFZQkFmOEMKQVFFd0hRWURWUjBPQkJZRUZPcTZrb1NqZWpxSytEVWlBQ2dlckxqN1RoZHRNQW9HQ0NxR1NNNDlCQU1DQTBnQQpNRVVDSVFDM1BOMEJKcGo4Ty85b2d4RGRjNXovT2hWbGc3WVJWaUhkTm8vRXMrU2VrQUlnSzhWU3c2YjNmZ3JuCm4yVnhrNGFDYXFIMHRoWnVzczdjbjlRa2VtN1FUam89Ci0tLS0tRU5EIENFUlRJRklDQVRFLS0tLS0K
+    # Key used to register the ACME account — cert-manager creates it if absent
+    privateKeySecretRef:
+      name: step-ca-acme-account-key
+    solvers:
+      # HTTP-01 challenge injected as a temporary HTTPRoute via the Istio Gateway
+      - http01:
+          gatewayHTTPRoute:
+            parentRefs:
+              - group: gateway.networking.k8s.io
+                kind: Gateway
+                name: public-gateway
+                namespace: istio-ingress

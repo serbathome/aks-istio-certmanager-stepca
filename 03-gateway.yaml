@@ -1,0 +1,84 @@
+# Shared public Gateway in the istio-ingress namespace.
+#
+# Key design decisions:
+#
+# 1. cert-manager annotation triggers automatic Certificate creation for each
+#    HTTPS listener TLS secret via the ClusterIssuer step-ca-issuer.
+#    Each HTTPS listener gets its own Certificate and Secret.
+#
+# 2. spec.infrastructure.annotations redirect the Azure Load Balancer health
+#    probes for ports 80 and 443 to Istio's own status-port (15021, /healthz/ready).
+#    Without this, the LB uses HTTP/HTTPS probes on the data ports which return
+#    404 / TLS-failure (no Host / SNI header) → nodes are marked unhealthy →
+#    traffic is dropped.
+#
+# 3. Each hostname has a paired HTTP + HTTPS listener so that the ACME HTTP-01
+#    challenge HTTPRoute (created by cert-manager) can attach to the HTTP listener
+#    during certificate issuance/renewal.
+#
+# Adding a new application:
+#   1. Add an http + https listener pair for the new hostname below.
+#   2. Create a Deployment, Service, and HTTPRoute for the new app
+#      (see 04-nginx-web.yaml / 05-apache-web.yaml as templates).
+#   cert-manager will automatically issue a certificate for the new HTTPS listener.
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: public-gateway
+  namespace: istio-ingress
+  annotations:
+    cert-manager.io/cluster-issuer: step-ca-issuer
+spec:
+  gatewayClassName: istio
+  # Propagate Azure LB probe annotations onto the managed LoadBalancer Service.
+  # Probes are redirected to Istio status-port so they always return 200.
+  infrastructure:
+    annotations:
+      service.beta.kubernetes.io/port_80_health-probe_protocol: http
+      service.beta.kubernetes.io/port_80_health-probe_port: "15021"
+      service.beta.kubernetes.io/port_80_health-probe_request-path: /healthz/ready
+      service.beta.kubernetes.io/port_443_health-probe_protocol: http
+      service.beta.kubernetes.io/port_443_health-probe_port: "15021"
+      service.beta.kubernetes.io/port_443_health-probe_request-path: /healthz/ready
+  listeners:
+    # --- www.my-cloud-lab.com (nginx-web) ---
+    - name: nginx-web-http
+      hostname: www.my-cloud-lab.com
+      port: 80
+      protocol: HTTP
+      allowedRoutes:
+        namespaces:
+          from: All
+    - name: nginx-web-https
+      hostname: www.my-cloud-lab.com
+      port: 443
+      protocol: HTTPS
+      tls:
+        mode: Terminate
+        # Secret is automatically created by cert-manager in this namespace
+        certificateRefs:
+          - name: nginx-web-tls
+      allowedRoutes:
+        namespaces:
+          from: All
+
+    # --- apache.my-cloud-lab.com (apache-web) ---
+    - name: apache-web-http
+      hostname: apache.my-cloud-lab.com
+      port: 80
+      protocol: HTTP
+      allowedRoutes:
+        namespaces:
+          from: All
+    - name: apache-web-https
+      hostname: apache.my-cloud-lab.com
+      port: 443
+      protocol: HTTPS
+      tls:
+        mode: Terminate
+        # Secret is automatically created by cert-manager in this namespace
+        certificateRefs:
+          - name: apache-web-tls
+      allowedRoutes:
+        namespaces:
+          from: All
