@@ -1,32 +1,42 @@
-# AKS + Istio + Smallstep CA + cert-manager — Setup-Anleitung
+# AKS auf Azure Local + MetalLB + Istio + Smallstep CA + cert-manager — Setup-Anleitung
 
-Dieses Dokument beschreibt, wie alle in dieser Demo verwendeten Komponenten
-installiert und konfiguriert werden, und erläutert die Manifeste in diesem Ordner.
+Dieses Dokument beschreibt, wie alle in dieser Demo verwendeten Komponenten auf
+einem **AKS-Cluster auf Azure Local** (AKS enabled by Azure Arc) installiert und
+konfiguriert werden, und erläutert die Manifeste in diesem Ordner. Die Control
+Plane läuft auf Ihrem Azure-Local-Cluster; der Cluster ist Arc-verbunden,
+sodass Azure-Cluster-Extensions (einschließlich cert-manager) auf dieselbe Weise
+installiert werden können wie auf Cloud-AKS.
 
 ## Voraussetzungen
 
-- AKS-Cluster bereitgestellt (Ressourcengruppe `aks`, Clustername `aks`)
+- AKS-Cluster auf **Azure Local** bereitgestellt (Ressourcengruppe `aks`,
+  Clustername `aks`), Arc-verbunden (`Microsoft.Kubernetes/connectedClusters`)
+- **MetalLB** im Cluster installiert, um `LoadBalancer`-Services bereitzustellen
+  (Azure Local besitzt keinen nativen Cloud-Load-Balancer; siehe §2)
 - `kubectl` mit dem Cluster verbunden
 - `helm` ≥ 3.x
-- `az` CLI an der korrekten Subscription angemeldet
+- `az` CLI an der korrekten Subscription angemeldet, mit installierten Extensions
+  `k8s-extension` und `connectedk8s` (`az extension add --name k8s-extension`,
+  `az extension add --name connectedk8s`)
 
 ---
 
 ## 1. Architekturüberblick
 
-Das Ziel dieses Setups ist es, auf AKS laufende Anwendungen über HTTPS
-bereitzustellen, **ohne dass jemals jemand eine Zertifikatsdatei anfassen muss**.
-Jedes Zertifikat wird automatisch ausgestellt, erneuert und rotiert; Operatoren
-deklarieren lediglich die *Absicht* in YAML („dieser Hostname wird über TLS von
-diesem Service bereitgestellt") und die Plattform kümmert sich um den Rest.
+Das Ziel dieses Setups ist es, auf AKS auf Azure Local laufende Anwendungen über
+HTTPS bereitzustellen, **ohne dass jemals jemand eine Zertifikatsdatei anfassen
+muss**. Jedes Zertifikat wird automatisch ausgestellt, erneuert und rotiert;
+Operatoren deklarieren lediglich die *Absicht* in YAML („dieser Hostname wird
+über TLS von diesem Service bereitgestellt") und die Plattform kümmert sich um
+den Rest.
 
 ```
-              Internet
+              Clients (LAN / Internet via NAT)
                  |
                  v
         +-------------------+
-        | Azure Load        |   öffentliche IP, Health-Probe auf :15021
-        | Balancer (Std)    |
+        | MetalLB Speaker   |   kündigt Service-ExternalIP im physischen /
+        | (L2-Modus, ARP)   |   VLAN-Netz von Azure Local an
         +---------+---------+
                   |
                   v (HTTP 80 / HTTPS 443)
@@ -60,9 +70,10 @@ diesem Service bereitgestellt") und die Plattform kümmert sich um den Rest.
 
 | Komponente | Rolle |
 |---|---|
-| **AKS** | Verwaltetes Kubernetes; stellt den Standard Load Balancer, Node-Identität und CSI-Treiber bereit. |
+| **AKS auf Azure Local** | Auf Azure Local verwaltete Kubernetes-Distribution (Arc-enabled). Stellt die Kubernetes-API, Node-Identität, CSI-Treiber und die Anbindung an Azure für Cluster-Extensions bereit. |
+| **MetalLB** | Ersetzt den Cloud-Load-Balancer, mit dem AKS in Azure ausgeliefert wird. Auf AKS auf Azure Local als Azure-Arc-Cluster-Extension installiert. Vergibt externe IPs aus einem konfigurierten Pool und kündigt sie im lokalen Netz via ARP (L2-Modus) oder BGP an. Macht den `LoadBalancer`-Service von Istio von außerhalb des Clusters erreichbar. |
 | **Gateway-API-CRDs** | Herstellerneutrale Nord-Süd-Traffic-API (`Gateway`, `HTTPRoute`). Ersetzt die alte `Ingress`-Ressource. |
-| **Istio** | Implementiert die `istio`-GatewayClass. Beim Anlegen eines `Gateway` startet Istios Controller einen Ingress-Gateway-Pod und einen `LoadBalancer`-Service. |
+| **Istio** | Implementiert die `istio`-GatewayClass. Beim Anlegen eines `Gateway` startet Istios Controller einen Ingress-Gateway-Pod und einen `LoadBalancer`-Service — MetalLB weist diesem Service dann eine externe IP zu. |
 | **cert-manager** | Beobachtet `Gateway`/`Ingress`/`Certificate`-Ressourcen und führt das ACME- (oder CA-)Protokoll aus, um X.509-Zertifikate zu beziehen. Speichert sie in Kubernetes-Secrets und erneuert sie vor Ablauf. |
 | **step-ca (Smallstep)** | In-Cluster-Private-CA. Stellt ein ACME-Directory bereit, sodass cert-manager Zertifikate auf gleichem Weg wie bei Let's Encrypt anfordern kann. |
 | **trust-manager** *(im cert-manager-Extension enthalten)* | Verteilt das Root-CA-Zertifikat als `Bundle` (ConfigMap) in jeden Namespace, der ihm vertrauen soll. |
@@ -76,10 +87,17 @@ diesem Service bereitgestellt") und die Plattform kümmert sich um den Rest.
   Ost-West-mTLS, Traffic-Shifting und Observability nutzen, ohne eine zweite
   Data Plane einzuführen.
 - **cert-manager** — der De-facto-Standard für automatisiertes TLS auf Kubernetes.
-  Die AKS-Extension hält ihn ohne manuelle Helm-Upgrades aktuell.
+  Die Installation als **Azure-Arc-Cluster-Extension** überlässt Azure den Lifecycle
+  und erspart manuelle Helm-Upgrades; auf AKS auf Azure Local funktioniert das
+  exakt wie die Cluster-Extension auf Cloud-AKS.
 - **step-ca mit ACME** — cert-manager nutzt *exakt denselben Codepfad* wie bei
   Let's Encrypt. Die Issuer-URL lässt sich später austauschen, ohne dass sich
   sonst etwas ändert.
+- **MetalLB statt Cloud-LB** — Azure Local besitzt keine native
+  `LoadBalancer`-Implementierung, daher übernimmt MetalLB diese Rolle mit
+  standardmäßiger Kubernetes-Service-Semantik. Wie cert-manager wird MetalLB
+  auf AKS auf Azure Local als Azure-Arc-Cluster-Extension ausgeliefert, sodass
+  Azure den Lifecycle übernimmt. Istio muss nichts davon wissen.
 
 ### Ablauf der Zertifikatsausstellung (HTTP-01)
 
@@ -125,10 +143,12 @@ diesem Service bereitgestellt") und die Plattform kümmert sich um den Rest.
 - **cert-manager-Metriken überwachen** (`certmanager_certificate_expiration_timestamp_seconds`)
   und alarmieren, wenn ein Zertifikat in weniger als 7 Tagen abläuft ohne
   erfolgreiche Erneuerung.
-- **Gateway-Probe-Port auf Istios Status-Port (`15021`) festnageln** bei Azure LB,
-  um die in §8 beschriebene 404/TLS-Falle zu vermeiden.
+- **Einen dedizierten IP-Bereich für MetalLB reservieren** in Ihrer
+  Azure-Local-Netzplanung, außerhalb jedes DHCP-Scopes, und sicherstellen,
+  dass diese IPs von Clients erreichbar / routbar sind. Siehe §3 für die
+  `IPAddressPool`-Konfiguration.
 - **In Produktion DNS-01-Challenges bevorzugen**, wenn der HTTP-Listener nicht
-  zuverlässig aus dem Internet erreichbar ist (private Cluster, interne LBs) —
+  zuverlässig aus step-ca erreichbar ist (private Cluster, isolierte VLANs) —
   siehe Alternative 2 unten.
 
 ### Alternative Architekturen
@@ -203,24 +223,38 @@ häufig kombiniert.
 
 ---
 
-## 2. cert-manager (AKS-Extension)
+## 2. cert-manager (Arc-Cluster-Extension)
 
-cert-manager wird als **AKS-Cluster-Extension** (First-Party) installiert,
-wodurch Azure den Lifecycle übernimmt und manuelle Helm-Upgrades entfallen.
+cert-manager wird als **Azure-Arc-Cluster-Extension** (First-Party) installiert —
+auf dieselbe Weise wie auf Cloud-AKS; lediglich der Cluster-Typ ändert sich von
+`managedClusters` zu `connectedClusters`, da AKS auf Azure Local gegenüber Azure
+als Arc-verbundener Kubernetes-Cluster auftritt.
 
 ```bash
-az aks extension create \
-  --cluster-name aks \
+az k8s-extension create \
   --resource-group aks \
+  --cluster-name aks \
+  --cluster-type connectedClusters \
   --name azure-cert-management \
-  --extension-type Microsoft.CertificateManager \
+  --extension-type microsoft.azure.certmanager \
   --release-namespace cert-manager
 ```
+
+> Der Extension-Typname für Arc-verbundene Cluster ist
+> `microsoft.azure.certmanager`. Der klassische Cloud-AKS-Extension-Typ
+> (`Microsoft.CertificateManager`, aufgerufen über `az aks extension create`)
+> zielt auf `managedClusters` und ist hier nicht anwendbar. Falls die
+> Installation fehlschlägt, mit
+> `az k8s-extension extension-types list --location <region>` den aktuellen
+> Namen prüfen — Microsoft benennt Arc-Extensions gelegentlich um.
 
 Überprüfung:
 
 ```bash
 kubectl get pods -n cert-manager
+az k8s-extension show \
+  --resource-group aks --cluster-name aks --cluster-type connectedClusters \
+  --name azure-cert-management
 ```
 
 > Die Extension installiert cert-manager + cainjector + webhook sowie
@@ -228,7 +262,93 @@ kubectl get pods -n cert-manager
 
 ---
 
-## 3. Gateway-API-CRDs
+## 3. MetalLB (Arc-Cluster-Extension)
+
+MetalLB stellt die `LoadBalancer`-Service-Implementierung bereit, die Cloud-AKS
+vom Azure-Standard-Load-Balancer bekommt. Ohne MetalLB bleibt der Ingress-Service
+von Istio im Status `Pending` und erhält nie eine externe IP.
+
+Auf AKS auf Azure Local wird MetalLB als **Azure-Arc-Cluster-Extension**
+(First-Party) installiert — gleiches Verfahren wie bei cert-manager in §2, nur
+mit einem anderen `--extension-type`.
+
+### 3.1 Installation
+
+```bash
+az k8s-extension create \
+  --resource-group aks \
+  --cluster-name aks \
+  --cluster-type connectedClusters \
+  --name metallb \
+  --extension-type microsoft.metallb \
+  --release-namespace metallb-system
+```
+
+Überprüfung:
+
+```bash
+kubectl get pods -n metallb-system
+az k8s-extension show \
+  --resource-group aks --cluster-name aks --cluster-type connectedClusters \
+  --name metallb
+```
+
+Sie sollten ein `controller`-Deployment und einen `speaker`-DaemonSet-Pod pro
+Knoten sehen.
+
+> Falls die Installation mit „extension type not found“ fehlschlägt, den
+> aktuellen Namen mit
+> `az k8s-extension extension-types list --location <region>` prüfen —
+> Microsoft benennt Arc-Extensions gelegentlich um. Die CRDs und
+> Ressourcenformen unten bleiben unabhängig vom Extension-Namen gleich.
+
+### 3.2 IP-Pool konfigurieren (L2-Modus)
+
+Wählen Sie einen Bereich freier IPs im selben Subnetz wie die
+AKS-auf-Azure-Local-Knoten — diese IPs dürfen **nicht** per DHCP vergeben werden
+und müssen für Ihre Clients erreichbar sein. Anwenden:
+
+```yaml
+apiVersion: metallb.io/v1beta1
+kind: IPAddressPool
+metadata:
+  name: default-pool
+  namespace: metallb-system
+spec:
+  addresses:
+    - 192.0.2.240-192.0.2.250   # <-- durch Ihren reservierten Bereich ersetzen
+---
+apiVersion: metallb.io/v1beta1
+kind: L2Advertisement
+metadata:
+  name: default-l2
+  namespace: metallb-system
+spec:
+  ipAddressPools:
+    - default-pool
+```
+
+Für Multi-Rack- oder geroutete Setups statt `L2Advertisement` den BGP-Modus
+verwenden (`BGPPeer` + `BGPAdvertisement`) — siehe die
+[MetalLB-BGP-Doku](https://metallb.io/configuration/#bgp-configuration).
+
+### 3.3 Was MetalLB dem Istio-Gateway übergibt
+
+Beim Anwenden von `03-gateway.yaml` legt Istio im Namespace `istio-ingress` einen
+`LoadBalancer`-Service an. MetalLB wählt die nächste freie IP aus `default-pool`,
+weist sie als `EXTERNAL-IP` des Services zu, und der Speaker auf dem gewählten
+Knoten beantwortet ARP-Anfragen für diese IP. Verweisen Sie Ihre DNS-Records auf
+diese IP.
+
+```bash
+kubectl get svc -n istio-ingress
+# NAME              TYPE           CLUSTER-IP    EXTERNAL-IP     PORT(S)
+# public-gateway    LoadBalancer   10.0.123.45   192.0.2.240     80:30080/TCP,443:30443/TCP
+```
+
+---
+
+## 4. Gateway-API-CRDs
 
 Die Kubernetes-Gateway-API-CRDs sind **nicht in Istios Helm-Charts enthalten** und
 müssen vor Istio separat installiert werden. Istios Controller startet ohne die
@@ -257,7 +377,7 @@ kubectl get crd | grep gateway.networking.k8s.io
 
 ---
 
-## 4. Istio (Helm)
+## 5. Istio (Helm)
 
 Istio wird mit den offiziellen Helm-Charts aus dem `istio`-Repo installiert und
 zeigt auf die AKS-gespiegelte Image-Registry (`mcr.microsoft.com/oss/istio`).
@@ -292,11 +412,12 @@ Die `istio`-GatewayClass sollte als `Accepted: True` erscheinen.
 
 > Es wird kein dediziertes Ingress-Gateway-Deployment manuell erstellt — Istios
 > Gateway-Controller legt es automatisch an, sobald eine `Gateway`-Ressource
-> angewendet wird (siehe `03-gateway.yaml`).
+> angewendet wird (siehe `03-gateway.yaml`). MetalLB weist diesem Service
+> anschließend eine externe IP zu.
 
 ---
 
-## 5. Smallstep CA (Helm)
+## 6. Smallstep CA (Helm)
 
 Smallstep step-ca wird als In-Cluster-Private-CA installiert. Es stellt einen
 ACME-Provisioner bereit, den cert-manager zur automatischen Ausstellung und
@@ -369,7 +490,7 @@ Die CA ist erreichbar unter:
 
 ---
 
-## 6. Manifeste in diesem Ordner
+## 7. Manifeste in diesem Ordner
 
 In dieser Reihenfolge anwenden:
 
@@ -389,7 +510,7 @@ kubectl apply -f test/05-apache-web.yaml
 |---|---|---|
 | `00-namespace.yaml` | `Namespace` `istio-ingress` | Erforderlich, bevor das Gateway angelegt werden kann. Kein Injection-Label nötig — der Istio-Gateway-API-Controller verwaltet den Gateway-Pod für uns. |
 | `02-clusterissuer.yaml` | `ClusterIssuer` `step-ca-issuer` | ACME-Issuer, der auf die interne step-ca zeigt; HTTP-01-Challenge wird über `public-gateway` ausgeliefert |
-| `03-gateway.yaml` | `Gateway` `public-gateway` | Gemeinsames Ingress-Gateway. HTTP+HTTPS-Listener-Paare für `www.my-cloud-lab.com` und `apache.my-cloud-lab.com`; die cert-manager-Annotation stößt Auto-TLS für jeden HTTPS-Listener an; **Azure-LB-Probe-Fix** enthalten |
+| `03-gateway.yaml` | `Gateway` `public-gateway` | Gemeinsames Ingress-Gateway. HTTP+HTTPS-Listener-Paare für `www.my-cloud-lab.com` und `apache.my-cloud-lab.com`; die cert-manager-Annotation stößt Auto-TLS für jeden HTTPS-Listener an. Enthält Azure-LB-Probe-Annotationen, die **auf MetalLB wirkungslos** sind (siehe §9) — können drinbleiben oder entfernt werden. |
 | `04-nginx-web.yaml` | `Deployment` + `Service` + `HTTPRoute` `nginx-web` | Beispiel-nginx-App auf `www.my-cloud-lab.com` |
 | `05-apache-web.yaml` | `Deployment` + `Service` + `HTTPRoute` `apache-web` | Beispiel-httpd-App auf `apache.my-cloud-lab.com` |
 | `step-ca-values.yaml` | _Helm-Values_ | Values-Datei für das step-ca-Chart (siehe §5). Kein Kubernetes-Manifest. |
@@ -401,7 +522,7 @@ HTTPS-Listener. Ein manuelles Zertifikatsmanifest ist nicht nötig.
 
 ---
 
-## 7. Alternative: Enterprise-Issuing-CA direkt in cert-manager (ohne step-ca)
+## 8. Alternative: Enterprise-Issuing-CA direkt in cert-manager (ohne step-ca)
 
 
 Wenn Sie bereits ein Enterprise-Issuing-CA-Zertifikat und den zugehörigen
@@ -490,21 +611,23 @@ benötigen.
 
 ---
 
-## 8. Fix für die Azure-Load-Balancer-Healthprobe
+## 9. MetalLB vs. Azure-LB-Healthprobes
 
-Standardmäßig leitet der AKS-`cloud-provider-azure` das Probe-Protokoll aus
-`appProtocol` an den Service-Ports ab. Istios Gateway-Controller setzt
-`appProtocol: http` / `https`, wodurch der LB die Daten-Ports per HTTP/HTTPS-GET
-`/` probt.
+Auf Cloud-AKS programmiert `cloud-provider-azure` den Azure-Standard-Load-Balancer
+so, dass er Backend-Pods aktiv per HTTP/HTTPS-GET probt. Da Istio Listener an
+bestimmte Hostnamen bindet, liefert eine Probe ohne `Host`-Header `404`, eine
+HTTPS-Probe ohne SNI scheitert am TLS-Handshake — Azure markiert alle Knoten als
+unhealthy. Der klassische Workaround leitet die Probes über
+`service.beta.kubernetes.io/port_<n>_health-probe_*`-Annotationen auf dem
+`LoadBalancer`-Service auf Istios Status-Port (`15021` / `/healthz/ready`) um.
 
-**Problem:** Istio bindet Listener an einen bestimmten Hostnamen; eine Probe
-ohne `Host`-Header liefert `404`, eine HTTPS-Probe ohne SNI scheitert komplett
-am TLS-Handshake. Azure markiert alle Knoten als unhealthy und leitet keinen
-Traffic mehr weiter.
+**Auf AKS auf Azure Local mit MetalLB existiert dieses Problem nicht.** MetalLB
+führt keine L7-Health-Probes durch; es stützt sich auf die Endpoint-Readiness
+von Kubernetes und (im L2-Modus) auf einen pro Service gewählten Speaker, der
+für die VIP per ARP antwortet. Solange die Istio-Gateway-Pods `Ready` sind,
+fließt Traffic.
 
-**Fix:** Der Block `spec.infrastructure.annotations` in `03-gateway.yaml` leitet
-die LB-Probes für Ports 80 und 443 auf Istios eingebauten Status-Endpunkt um
-(`15021` / `/healthz/ready`), der immer `200` zurückgibt.
+Der in `03-gateway.yaml` belassene Block `spec.infrastructure.annotations`:
 
 ```yaml
 infrastructure:
@@ -517,6 +640,21 @@ infrastructure:
     service.beta.kubernetes.io/port_443_health-probe_request-path: /healthz/ready
 ```
 
-Diese Annotationen werden von Istios Controller auf den verwalteten
-`LoadBalancer`-Service propagiert, und `cloud-provider-azure` rekonfiguriert
-daraufhin die Azure-LB-Probes entsprechend.
+ist auf MetalLB ein **No-op** — MetalLB ignoriert
+`service.beta.kubernetes.io/*`-Cloud-Annotationen. Sie können ihn drinlassen
+(nützlich, falls dasselbe Manifest später auf Cloud-AKS wiederverwendet wird)
+oder entfernen. Er ist nicht schädlich.
+
+Was Sie stattdessen auf MetalLB ggf. tunen wollen:
+
+- **`externalTrafficPolicy: Local`** am Istio-Gateway-Service bewahrt die
+  Client-Source-IP und hält MetalLBs ARP-Responder an einen Knoten gebunden,
+  auf dem ein Ready-Gateway-Pod läuft. Hinzufügbar über
+  `service.beta.kubernetes.io/external-traffic-policy: Local` im
+  `infrastructure.annotations`-Block oder durch Patchen des erzeugten Service.
+- **Speaker-Knotenauswahl** — standardmäßig läuft der Speaker auf jedem Knoten;
+  zum Einschränken auf eine Teilmenge (z. B. nur Knoten am Load-Balancer-VLAN)
+  `speaker.nodeSelector` über `--configuration-settings` der Extension setzen
+  (`az k8s-extension update ... --configuration-settings speaker.nodeSelector.kubernetes\\.io/role=lb`).
+  Das Speaker-DaemonSet **nicht** direkt editieren — der Extension-Reconciler
+  überschreibt Änderungen beim nächsten Sync.
